@@ -1,0 +1,798 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Bioluminescent Jellyfish · Three.js</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #010409; }
+  canvas { display: block; }
+  #vignette {
+    position: fixed; inset: 0; pointer-events: none;
+    background: radial-gradient(120% 100% at 50% 42%, transparent 52%, rgba(0, 2, 8, 0.62) 100%);
+  }
+  #hud {
+    position: fixed; left: 18px; bottom: 14px; pointer-events: none;
+    font: 11px/1.6 "Courier New", monospace; letter-spacing: 0.14em;
+    text-transform: uppercase; color: rgba(140, 200, 235, 0.5);
+    text-shadow: 0 0 12px rgba(60, 180, 255, 0.25);
+  }
+  #hud b { color: rgba(190, 230, 255, 0.78); font-weight: 600; }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<div id="vignette"></div>
+<div id="hud"><b>AURELIA</b> · bioluminescent drift<br>drag — orbit · scroll — zoom</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+// ---------------------------------------------------------------------------
+// Constants & palette
+// ---------------------------------------------------------------------------
+const TAU = Math.PI * 2;
+const PULSE_SPEED = 2.1;   // rad/s — speed of the bell thrust cycle
+const WAVE_K = 2.7;        // phase lag (rad) apex → rim: the traveling wave
+const BELL_R = 2.3;
+const BELL_H = 1.85;
+
+const COL_CYAN    = new THREE.Color(0.16, 0.85, 1.00);
+const COL_VIOLET  = new THREE.Color(0.45, 0.32, 1.00);
+const COL_MAGENTA = new THREE.Color(1.00, 0.28, 0.80);
+
+const smoothstep = (a, b, x) => {
+  const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
+  return t * t * (3 - 2 * t);
+};
+
+// ---------------------------------------------------------------------------
+// Shared GLSL: the pulse field drives bell, canals, arms and tentacles, so
+// every strand lags behind the same thrust cycle.
+// ---------------------------------------------------------------------------
+const GLSL_PULSE = /* glsl */`
+  uniform float uTime;
+  uniform float uPulseSpeed;
+  const float WAVE_K = 2.7;
+  // traveling contraction wave: the crest starts at the apex (u = 0)
+  // and runs outward to the rim (u = 1)
+  float pulseField(float u, float t) {
+    float w = sin(t * uPulseSpeed - u * WAVE_K);
+    return pow(max(w, 0.0), 1.5);
+  }
+`;
+
+// ---------------------------------------------------------------------------
+// Bell (+ canals / gonads / stomach share the same deformation shader)
+// ---------------------------------------------------------------------------
+const BELL_VERT = /* glsl */`
+  ${GLSL_PULSE}
+  attribute float aU;            // 0 = apex, 1 = rim
+  uniform float uContraction;    // radial squeeze amplitude
+  uniform float uRimPull;        // how far the margin is dragged down
+  uniform float uApexLift;       // apex rise during contraction
+  uniform float uRipple;         // micro-ripple amplitude
+  varying float vU;
+  varying float vPulse;
+  varying vec3 vNormalW;
+  varying vec3 vPosW;
+
+  void main() {
+    float t = uTime;
+    float u = clamp(aU, 0.0, 1.0);
+    float p = pulseField(u, t);
+    float ang = atan(position.z, position.x);
+
+    // rhythmic contraction–expansion, strongest toward the margin
+    float shrink = 1.0 - uContraction * p * pow(u, 1.35);
+    vec3 q = vec3(position.x * shrink, position.y, position.z * shrink);
+
+    // margin curls in and down while the apex lifts
+    q.y -= uRimPull * p * pow(u, 3.0);
+    q.y += uApexLift * p * pow(1.0 - u, 2.0);
+
+    // living membrane: small traveling ripples around the bell
+    float rr = length(position.xz);
+    vec2 dir = rr > 1e-4 ? position.xz / rr : vec2(1.0, 0.0);
+    float ripple = sin(ang * 7.0 + t * 1.6 - u * 11.0) * sin(u * 3.14159);
+    q.xz += dir * ripple * uRipple * (0.35 + p);
+    q.y += sin(ang * 3.0 - t * 0.9) * 0.02 * u;
+
+    vU = u;
+    vPulse = p;
+    vNormalW = normalize(mat3(modelMatrix) * normal);
+    vec4 wp = modelMatrix * vec4(q, 1.0);
+    vPosW = wp.xyz;
+    gl_Position = projectionMatrix * viewMatrix * wp;
+  }
+`;
+
+const BELL_FRAG = /* glsl */`
+  uniform vec3 uColCore;   // cyan
+  uniform vec3 uColMid;    // violet
+  uniform vec3 uColRim;    // magenta
+  uniform float uIntensity;
+  varying float vU;
+  varying float vPulse;
+  varying vec3 vNormalW;
+  varying vec3 vPosW;
+
+  void main() {
+    vec3 N = normalize(vNormalW);
+    vec3 V = normalize(cameraPosition - vPosW);
+    float fres = pow(1.0 - abs(dot(N, V)), 2.1);
+
+    vec3 base = mix(uColCore, uColMid, smoothstep(0.08, 0.70, vU));
+    base = mix(base, uColRim, smoothstep(0.68, 1.00, vU));
+
+    // faint bioluminescent veils drifting over the membrane
+    float veil = 0.5 + 0.5 * sin(vU * 34.0 - vPulse * 4.0 + atan(vPosW.z, vPosW.x) * 2.0);
+    vec3 col = base * (0.10 + 0.14 * vU * veil);
+
+    // translucent Fresnel glow, flaring with each pulse
+    col += mix(uColCore, uColRim, vU) * fres * (0.70 + 0.80 * vPulse);
+    col += uColCore * vPulse * 0.08 * (1.0 - vU);
+
+    float alpha = clamp(0.06 + fres * 0.80 + vPulse * 0.05 * (1.0 - vU), 0.0, 1.0);
+    gl_FragColor = vec4(col * uIntensity, alpha);
+  }
+`;
+
+const CANAL_FRAG = /* glsl */`
+  uniform vec3 uColA;     // cyan
+  uniform vec3 uColB;     // pink-magenta
+  uniform float uGlow;
+  varying float vU;
+  varying float vPulse;
+  varying vec3 vNormalW;
+  varying vec3 vPosW;
+
+  void main() {
+    vec3 N = normalize(vNormalW);
+    vec3 V = normalize(cameraPosition - vPosW);
+    float fres = pow(1.0 - abs(dot(N, V)), 1.4);
+    vec3 col = mix(uColA, uColB, smoothstep(0.10, 0.90, vU));
+    col *= (0.30 + 0.70 * fres) * (0.45 + 0.40 * vPulse + 0.30 * vU) * uGlow;
+    gl_FragColor = vec4(col, 0.38);
+  }
+`;
+
+// ---------------------------------------------------------------------------
+// Tentacles: phase-delayed sinusoids + roots that follow the bell margin
+// ---------------------------------------------------------------------------
+const TENT_VERT = /* glsl */`
+  ${GLSL_PULSE}
+  attribute float aS;        // 0 at attachment → 1 at tip
+  attribute float aPhase;    // per-strand random phase
+  attribute float aAngle;    // attachment azimuth
+  varying float vS;
+  varying float vGlow;
+  uniform float uAmp;        // lateral wave amplitude
+  uniform float uLagK;       // phase delay per unit length
+  uniform float uRootPull;   // how strongly the root follows the margin
+
+  void main() {
+    float t = uTime;
+    float s = clamp(aS, 0.0, 1.0);
+    float thrust = pulseField(0.0, t);     // whole-bell contraction level
+    float rimPulse = pulseField(1.0, t);   // margin contraction, lagging
+
+    // sinusoids whose crests travel from root to tip
+    float lag = s * uLagK + aPhase;
+    float w1 = sin(t * 1.15 - lag);
+    float w2 = sin(t * 0.72 - lag * 1.63 + 1.7);
+
+    // strands whip harder right after the bell's thrust
+    float whip = 0.5 + 0.9 * thrust;
+    float amp = uAmp * pow(s, 1.35) * whip;
+
+    vec2 tang = vec2(-sin(aAngle), cos(aAngle));
+    vec2 radl = vec2(cos(aAngle), sin(aAngle));
+    vec3 off =
+        vec3(tang.x, 0.0, tang.y) * (w1 + 0.40 * w2) * amp +
+        vec3(radl.x, 0.0, radl.y) * (w2 * 0.55) * amp;
+    off.y += (w2 * 0.35 - 0.12) * amp * 0.5;
+
+    // root follows the contracting bell margin (fades out along the strand)
+    float rootW = 1.0 - smoothstep(0.0, 0.40, s);
+    off -= vec3(radl.x, 0.0, radl.y) * (rimPulse * uRootPull * rootW);
+    off.y -= rimPulse * uRootPull * 0.55 * rootW;
+
+    vS = s;
+    vGlow = thrust;
+    vec4 wp = modelMatrix * vec4(position + off, 1.0);
+    gl_Position = projectionMatrix * viewMatrix * wp;
+  }
+`;
+
+const TENT_FRAG = /* glsl */`
+  uniform vec3 uColRoot;   // magenta-violet near the bell
+  uniform vec3 uColTip;    // cyan toward the tips
+  varying float vS;
+  varying float vGlow;
+
+  void main() {
+    vec3 col = mix(uColRoot, uColTip, smoothstep(0.0, 0.55, vS));
+    float fade = 1.0 - smoothstep(0.45, 1.0, vS);
+    float a = (0.10 + 0.22 * vGlow) * fade;
+    gl_FragColor = vec4(col * (0.55 + 0.50 * vGlow), a);
+  }
+`;
+
+// ---------------------------------------------------------------------------
+// Oral arms: wider frilled ribbons, same lagged wave physics + frill ripples
+// ---------------------------------------------------------------------------
+const ARM_VERT = /* glsl */`
+  ${GLSL_PULSE}
+  attribute float aS;
+  attribute float aPhase;
+  attribute float aAngle;
+  attribute float aAcross;   // -1..1 across the ribbon width
+  varying float vS;
+  varying float vAcross;
+  varying float vGlow;
+  uniform float uAmp;
+  uniform float uLagK;
+
+  void main() {
+    float t = uTime;
+    float s = clamp(aS, 0.0, 1.0);
+    float thrust = pulseField(0.0, t);
+
+    float lag = s * uLagK * 0.7 + aPhase;
+    float w1 = sin(t * 0.90 - lag);
+    float w2 = sin(t * 0.55 - lag * 1.40 + 2.1);
+    float amp = uAmp * pow(s, 1.3) * (0.5 + 0.9 * thrust);
+
+    vec2 tang = vec2(-sin(aAngle), cos(aAngle));
+    vec2 radl = vec2(cos(aAngle), sin(aAngle));
+    vec3 off = vec3(tang.x, 0.0, tang.y) * (w1 + 0.40 * w2) * amp;
+    off.y += w2 * amp * 0.25;
+
+    // frills: ripples racing along the ruffled edges, delayed by length
+    float frill = sin(s * 22.0 - t * 2.0 + aAcross * 2.6 + aPhase) * (0.045 + 0.10 * s);
+    off += vec3(radl.x, 0.0, radl.y) * frill;
+    off.y += frill * 0.3;
+
+    vS = s;
+    vAcross = aAcross;
+    vGlow = thrust;
+    vec4 wp = modelMatrix * vec4(position + off, 1.0);
+    gl_Position = projectionMatrix * viewMatrix * wp;
+  }
+`;
+
+const ARM_FRAG = /* glsl */`
+  uniform vec3 uColA;     // violet
+  uniform vec3 uColB;     // magenta
+  varying float vS;
+  varying float vAcross;
+  varying float vGlow;
+
+  void main() {
+    float edge = abs(vAcross);
+    vec3 col = mix(uColA, uColB, smoothstep(0.0, 0.75, vS));
+    col = mix(col, uColB * 1.10, smoothstep(0.70, 1.0, edge));   // luminous frill edges
+    float bands = 0.70 + 0.30 * sin(vS * 30.0 + vGlow * 3.0);
+    float fade = 1.0 - smoothstep(0.72, 1.0, vS);
+    gl_FragColor = vec4(col * bands * (0.35 + 0.45 * vGlow), 0.22 * fade);
+  }
+`;
+
+// ---------------------------------------------------------------------------
+// Marine snow
+// ---------------------------------------------------------------------------
+const SNOW_VERT = /* glsl */`
+  uniform float uTime;
+  attribute float aSeed;
+  attribute float aSize;
+  varying float vTw;
+
+  void main() {
+    vec3 p = position;
+    float sp = 0.10 + fract(aSeed * 7.31) * 0.28;               // sinking speed
+    p.y = mod(p.y - uTime * sp + 12.0, 24.0) - 12.0;
+    p.x += sin(uTime * (0.05 + fract(aSeed * 3.7) * 0.10) + aSeed * 6.2831) * 0.7;
+    p.z += cos(uTime * (0.04 + fract(aSeed * 5.1) * 0.10) + aSeed * 4.0) * 0.7;
+
+    vec4 mv = modelViewMatrix * vec4(p, 1.0);
+    float dist = max(-mv.z, 0.001);
+    float tw = 0.55 + 0.45 * sin(uTime * (0.6 + fract(aSeed * 9.0) * 1.7) + aSeed * 40.0);
+    vTw = tw * smoothstep(34.0, 14.0, dist) * smoothstep(1.5, 3.5, dist);
+    gl_PointSize = aSize * (90.0 / dist) * (0.70 + 0.60 * tw);
+    gl_Position = projectionMatrix * mv;
+  }
+`;
+
+const SNOW_FRAG = /* glsl */`
+  varying float vTw;
+
+  void main() {
+    float d = length(gl_PointCoord - 0.5);
+    float a = smoothstep(0.5, 0.04, d);
+    a *= a * vTw;
+    vec3 col = mix(vec3(0.45, 0.75, 1.0), vec3(0.85, 0.95, 1.0), vTw);
+    gl_FragColor = vec4(col * a, a);
+  }
+`;
+
+// ---------------------------------------------------------------------------
+// Volumetric light shafts (soft additive cones from above)
+// ---------------------------------------------------------------------------
+const SHAFT_VERT = /* glsl */`
+  varying vec3 vN;
+  varying vec3 vW;
+  varying float vH;
+
+  void main() {
+    vN = normalize(mat3(modelMatrix) * normal);
+    vec4 wp = modelMatrix * vec4(position, 1.0);
+    vW = wp.xyz;
+    vH = uv.y;                        // 0 = bottom of the cone, 1 = surface
+    gl_Position = projectionMatrix * viewMatrix * wp;
+  }
+`;
+
+const SHAFT_FRAG = /* glsl */`
+  uniform float uTime;
+  uniform vec3 uColor;
+  uniform float uOpacity;
+  varying vec3 vN;
+  varying vec3 vW;
+  varying float vH;
+
+  void main() {
+    vec3 V = normalize(cameraPosition - vW);
+    float facing = abs(dot(normalize(vN), V));
+    float soft = pow(facing, 1.7);                        // fade silhouette edges
+    float grad = pow(clamp(vH, 0.0, 1.0), 1.2);           // brighter toward the surface
+    float shimmer = 0.72 + 0.28 * sin(uTime * 0.35 + vW.x * 0.6 + vW.z * 0.9);
+    float a = soft * mix(0.35, 1.0, grad) * shimmer * uOpacity;
+    gl_FragColor = vec4(uColor * a, a);
+  }
+`;
+
+// ---------------------------------------------------------------------------
+// Background gradient sphere
+// ---------------------------------------------------------------------------
+const BG_VERT = /* glsl */`
+  varying vec3 vP;
+  void main() {
+    vP = position;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
+`;
+const BG_FRAG = /* glsl */`
+  varying vec3 vP;
+  void main() {
+    float h = clamp(vP.y / 55.0 * 0.5 + 0.5, 0.0, 1.0);
+    vec3 deep = vec3(0.0008, 0.003, 0.009);
+    vec3 up   = vec3(0.006, 0.028, 0.058);
+    gl_FragColor = vec4(mix(deep, up, pow(h, 1.8)), 1.0);
+  }
+`;
+
+// ---------------------------------------------------------------------------
+// Geometry builders
+// ---------------------------------------------------------------------------
+function bellProfile(u) {
+  const a = Math.sin(u * Math.PI * 0.5);
+  const c = u > 0.86 ? (u - 0.86) / 0.14 : 0;
+  const r = BELL_R * Math.pow(a, 0.9) * (1 - 0.05 * c * c);
+  const y = BELL_H * Math.cos(u * Math.PI * 0.5) * (1 + 0.12 * u * u) - 0.14 * c * c;
+  return { r, y };
+}
+
+function buildBell(radialSeg = 128, ringSeg = 72) {
+  const pos = [], aU = [], idx = [];
+  const col = radialSeg + 1;
+  for (let i = 0; i <= ringSeg; i++) {
+    const u = i / ringSeg;
+    const { r, y } = bellProfile(u);
+    for (let j = 0; j < col; j++) {
+      const th = (j / radialSeg) * TAU;
+      pos.push(Math.cos(th) * r, y, Math.sin(th) * r);
+      aU.push(u);
+    }
+  }
+  for (let i = 0; i < ringSeg; i++) {
+    for (let j = 0; j < radialSeg; j++) {
+      const a = i * col + j, b = a + 1, c = (i + 1) * col + j, d = c + 1;
+      idx.push(a, c, b, b, c, d);
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('aU', new THREE.Float32BufferAttribute(aU, 1));
+  g.setIndex(idx);
+  g.computeVertexNormals();
+  return g;
+}
+
+function buildCanal(theta, scale = 0.93) {
+  const pts = [];
+  const N = 22;
+  for (let i = 0; i <= N; i++) {
+    const u = 0.06 + 0.92 * (i / N);
+    const { r, y } = bellProfile(u);
+    pts.push(new THREE.Vector3(
+      Math.cos(theta) * r * scale,
+      y * scale + 0.02,
+      Math.sin(theta) * r * scale
+    ));
+  }
+  const curve = new THREE.CatmullRomCurve3(pts);
+  const g = new THREE.TubeGeometry(curve, 48, 0.02, 5, false);
+  // per-vertex meridional parameter, matching TubeGeometry's vertex ordering
+  const per = 6; // radialSegments + 1
+  const count = g.attributes.position.count;
+  const aU = new Float32Array(count);
+  for (let k = 0; k < count; k++) {
+    aU[k] = 0.06 + 0.92 * Math.min(1, Math.floor(k / per) / 48);
+  }
+  g.setAttribute('aU', new THREE.BufferAttribute(aU, 1));
+  return g;
+}
+
+function fillAUniform(geo, value) {
+  const count = geo.attributes.position.count;
+  geo.setAttribute('aU', new THREE.BufferAttribute(new Float32Array(count).fill(value), 1));
+  return geo;
+}
+
+function buildOralArms(count = 14) {
+  const rows = 56, cols = 5;
+  const pos = [], aS = [], aPhase = [], aAngle = [], aAcross = [], idx = [];
+  let vOff = 0;
+  for (let k = 0; k < count; k++) {
+    const ang = (k / count) * TAU + (Math.random() - 0.5) * 0.12;
+    const phase = Math.random() * TAU;
+    const wPhase = Math.random() * TAU;
+    const len = 3.3 + Math.random() * 1.1;
+    const attachR = 0.36 + (k % 3) * 0.09;
+    const wx = -Math.sin(ang), wz = Math.cos(ang);   // width direction (tangential)
+    for (let i = 0; i <= rows; i++) {
+      const s = i / rows;
+      const drift = 0.30 * Math.sin(s * 2.4);        // gentle outward curl
+      const rNow = attachR + drift;
+      const cx = Math.cos(ang) * rNow;
+      const cz = Math.sin(ang) * rNow;
+      const cy = -0.10 - s * len;
+      // frilly width: pinched root, swelling mid-arm, ruffled, pointed tip
+      const hw = 0.30 * smoothstep(0, 0.10, s) * (1 - smoothstep(0.55, 1.0, s))
+               * (1 + 0.30 * Math.sin(s * 26 + wPhase));
+      for (let j = 0; j < cols; j++) {
+        const across = (j / (cols - 1)) * 2 - 1;
+        pos.push(cx + wx * across * hw, cy, cz + wz * across * hw);
+        aS.push(s); aPhase.push(phase); aAngle.push(ang); aAcross.push(across);
+      }
+    }
+    for (let i = 0; i < rows; i++) {
+      for (let j = 0; j < cols - 1; j++) {
+        const a = vOff + i * cols + j, b = a + 1, c = a + cols, d = c + 1;
+        idx.push(a, c, b, b, c, d);
+      }
+    }
+    vOff += (rows + 1) * cols;
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('aS', new THREE.Float32BufferAttribute(aS, 1));
+  g.setAttribute('aPhase', new THREE.Float32BufferAttribute(aPhase, 1));
+  g.setAttribute('aAngle', new THREE.Float32BufferAttribute(aAngle, 1));
+  g.setAttribute('aAcross', new THREE.Float32BufferAttribute(aAcross, 1));
+  g.setIndex(idx);
+  return g;
+}
+
+function buildTentacles(count = 64) {
+  const rows = 40, cols = 2;
+  const pos = [], aS = [], aPhase = [], aAngle = [], idx = [];
+  let vOff = 0;
+  for (let k = 0; k < count; k++) {
+    const ang = (k / count) * TAU + (Math.random() - 0.5) * 0.05;
+    const attachR = BELL_R * 0.965 * (0.97 + Math.random() * 0.05);
+    const phase = Math.random() * TAU;
+    const len = 4.6 + Math.random() * 1.8;
+    const rx = Math.cos(ang), rz = Math.sin(ang);
+    const tx = -Math.sin(ang), tz = Math.cos(ang);
+    for (let m = 0; m < 2; m++) {                    // two crossed ribbons → volume
+      const w = m === 0 ? { x: tx, z: tz } : { x: rx, z: rz };
+      for (let i = 0; i <= rows; i++) {
+        const s = i / rows;
+        const breathe = 1 + 0.05 * Math.sin(s * 2.0 + ang);
+        const cx = rx * attachR * breathe;
+        const cz = rz * attachR * breathe;
+        const cy = -0.05 - s * len;
+        const hw = 0.028 * (1 - s) + 0.005;          // tapering strand
+        for (let j = 0; j < cols; j++) {
+          const across = (j / (cols - 1)) * 2 - 1;
+          pos.push(cx + w.x * across * hw, cy, cz + w.z * across * hw);
+          aS.push(s); aPhase.push(phase); aAngle.push(ang);
+        }
+      }
+      for (let i = 0; i < rows; i++) {
+        const a = vOff + i * cols, b = a + 1, c = a + cols, d = c + 1;
+        idx.push(a, c, b, b, c, d);
+      }
+      vOff += (rows + 1) * cols;
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('aS', new THREE.Float32BufferAttribute(aS, 1));
+  g.setAttribute('aPhase', new THREE.Float32BufferAttribute(aPhase, 1));
+  g.setAttribute('aAngle', new THREE.Float32BufferAttribute(aAngle, 1));
+  g.setIndex(idx);
+  return g;
+}
+
+function buildSnow(n = 800) {
+  const pos = new Float32Array(n * 3);
+  const seed = new Float32Array(n);
+  const size = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    pos[i * 3]     = (Math.random() - 0.5) * 30;
+    pos[i * 3 + 1] = (Math.random() - 0.5) * 24;
+    pos[i * 3 + 2] = (Math.random() - 0.5) * 30;
+    seed[i] = Math.random() * 100;
+    size[i] = 0.25 + Math.random() * 0.70;
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  g.setAttribute('aSeed', new THREE.BufferAttribute(seed, 1));
+  g.setAttribute('aSize', new THREE.BufferAttribute(size, 1));
+  return g;
+}
+
+// ---------------------------------------------------------------------------
+// Renderer / scene / camera / controls
+// ---------------------------------------------------------------------------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.1, 120);
+camera.position.set(0, 1.4, 8.6);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, -0.7, 0);
+controls.enableDamping = true;
+controls.dampingFactor = 0.06;
+controls.enablePan = false;
+controls.minDistance = 4.5;
+controls.maxDistance = 17;
+controls.minPolarAngle = 0.55;
+controls.maxPolarAngle = 2.45;
+controls.autoRotate = true;          // gentle camera drift
+controls.autoRotateSpeed = 0.4;
+
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(
+  new THREE.Vector2(window.innerWidth, window.innerHeight), 0.7, 0.75, 0.25
+);
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+
+// every material whose uTime must advance each frame
+const timeMats = [];
+const reg = (m) => { timeMats.push(m); return m; };
+
+// ---------------------------------------------------------------------------
+// Materials
+// ---------------------------------------------------------------------------
+const bellMat = reg(new THREE.ShaderMaterial({
+  uniforms: {
+    uTime: { value: 0 }, uPulseSpeed: { value: PULSE_SPEED },
+    uContraction: { value: 0.16 }, uRimPull: { value: 0.55 },
+    uApexLift: { value: 0.22 }, uRipple: { value: 0.035 },
+    uColCore: { value: COL_CYAN }, uColMid: { value: COL_VIOLET },
+    uColRim: { value: COL_MAGENTA }, uIntensity: { value: 1.0 },
+  },
+  vertexShader: BELL_VERT,
+  fragmentShader: BELL_FRAG,
+  transparent: true,
+  blending: THREE.AdditiveBlending,
+  depthWrite: false,
+  side: THREE.DoubleSide,
+}));
+
+const canalMat = reg(new THREE.ShaderMaterial({
+  uniforms: {
+    uTime: { value: 0 }, uPulseSpeed: { value: PULSE_SPEED },
+    uContraction: { value: 0.16 }, uRimPull: { value: 0.55 },
+    uApexLift: { value: 0.22 }, uRipple: { value: 0.0 },
+    uColA: { value: new THREE.Color(0.18, 0.90, 1.00) },
+    uColB: { value: new THREE.Color(1.00, 0.42, 0.88) },
+    uGlow: { value: 0.8 },
+  },
+  vertexShader: BELL_VERT,
+  fragmentShader: CANAL_FRAG,
+  transparent: true,
+  blending: THREE.AdditiveBlending,
+  depthWrite: false,
+  side: THREE.DoubleSide,
+}));
+
+const tentMat = reg(new THREE.ShaderMaterial({
+  uniforms: {
+    uTime: { value: 0 }, uPulseSpeed: { value: PULSE_SPEED },
+    uAmp: { value: 0.50 }, uLagK: { value: 7.5 }, uRootPull: { value: 0.45 },
+    uColRoot: { value: new THREE.Color(0.85, 0.33, 0.95) },
+    uColTip: { value: new THREE.Color(0.30, 0.85, 1.00) },
+  },
+  vertexShader: TENT_VERT,
+  fragmentShader: TENT_FRAG,
+  transparent: true,
+  blending: THREE.AdditiveBlending,
+  depthWrite: false,
+  side: THREE.DoubleSide,
+}));
+
+const armMat = reg(new THREE.ShaderMaterial({
+  uniforms: {
+    uTime: { value: 0 }, uPulseSpeed: { value: PULSE_SPEED },
+    uAmp: { value: 0.38 }, uLagK: { value: 5.0 },
+    uColA: { value: COL_VIOLET }, uColB: { value: COL_MAGENTA },
+  },
+  vertexShader: ARM_VERT,
+  fragmentShader: ARM_FRAG,
+  transparent: true,
+  blending: THREE.NormalBlending,
+  depthWrite: false,
+  side: THREE.DoubleSide,
+}));
+
+const snowMat = reg(new THREE.ShaderMaterial({
+  uniforms: { uTime: { value: 0 } },
+  vertexShader: SNOW_VERT,
+  fragmentShader: SNOW_FRAG,
+  transparent: true,
+  blending: THREE.AdditiveBlending,
+  depthWrite: false,
+}));
+
+const shaftMat = reg(new THREE.ShaderMaterial({
+  uniforms: {
+    uTime: { value: 0 },
+    uColor: { value: new THREE.Color(0.40, 0.68, 0.85) },
+    uOpacity: { value: 0.30 },
+  },
+  vertexShader: SHAFT_VERT,
+  fragmentShader: SHAFT_FRAG,
+  transparent: true,
+  blending: THREE.AdditiveBlending,
+  depthWrite: false,
+  side: THREE.DoubleSide,
+}));
+
+// ---------------------------------------------------------------------------
+// Assemble the scene
+// ---------------------------------------------------------------------------
+// background gradient dome
+const bg = new THREE.Mesh(
+  new THREE.SphereGeometry(60, 32, 20),
+  new THREE.ShaderMaterial({
+    vertexShader: BG_VERT, fragmentShader: BG_FRAG,
+    side: THREE.BackSide, depthWrite: false,
+  })
+);
+bg.renderOrder = -100;
+scene.add(bg);
+
+// the jellyfish
+const jelly = new THREE.Group();
+scene.add(jelly);
+
+const bell = new THREE.Mesh(buildBell(), bellMat);
+bell.frustumCulled = false;
+jelly.add(bell);
+
+// internal radial canals (16), plus stomach and 4 gonad arcs
+for (let k = 0; k < 16; k++) {
+  const canal = new THREE.Mesh(buildCanal((k / 16) * TAU), canalMat);
+  canal.frustumCulled = false;
+  jelly.add(canal);
+}
+
+const stomach = new THREE.Mesh(fillAUniform(new THREE.SphereGeometry(0.34, 24, 16), 0.03), canalMat);
+stomach.scale.set(1, 0.55, 1);
+stomach.position.y = 0.05;
+stomach.frustumCulled = false;
+jelly.add(stomach);
+
+for (let k = 0; k < 4; k++) {
+  const gonad = new THREE.Mesh(fillAUniform(new THREE.TorusGeometry(0.52, 0.05, 6, 20, Math.PI * 0.85), 0.12), canalMat);
+  gonad.geometry.rotateX(Math.PI / 2);              // lay flat under the bell
+  const ph = (k / 4) * TAU + Math.PI / 4;
+  gonad.rotation.y = -ph;
+  gonad.position.set(Math.cos(ph) * 0.34, -0.02, Math.sin(ph) * 0.34);
+  gonad.frustumCulled = false;
+  jelly.add(gonad);
+}
+
+// 14 frilled oral arms + 64 thin tentacles
+const arms = new THREE.Mesh(buildOralArms(14), armMat);
+arms.frustumCulled = false;
+jelly.add(arms);
+
+const tentacles = new THREE.Mesh(buildTentacles(64), tentMat);
+tentacles.frustumCulled = false;
+jelly.add(tentacles);
+
+// marine snow
+const snow = new THREE.Points(buildSnow(800), snowMat);
+snow.frustumCulled = false;
+scene.add(snow);
+
+// volumetric light shafts from above
+const shaftGroup = new THREE.Group();
+const shaftGeo = new THREE.CylinderGeometry(0.5, 2.6, 14, 24, 1, true);
+const shaftLayout = [
+  [-5.5, 3.0, -4.0,  0.16],
+  [ 4.5, 3.5, -6.0, -0.12],
+  [ 0.5, 4.0,  3.5,  0.08],
+  [-2.0, 3.2,  6.5, -0.18],
+  [ 7.0, 3.6,  2.0,  0.10],
+];
+for (const [x, y, z, tilt] of shaftLayout) {
+  const shaft = new THREE.Mesh(shaftGeo, shaftMat);
+  shaft.position.set(x, y, z);
+  shaft.rotation.z = tilt;
+  shaft.rotation.x = tilt * 0.6;
+  shaft.renderOrder = -10;
+  shaftGroup.add(shaft);
+}
+scene.add(shaftGroup);
+
+// ---------------------------------------------------------------------------
+// Animation loop
+// ---------------------------------------------------------------------------
+const clock = new THREE.Clock();
+const pulseAt = (u, t) => Math.pow(Math.max(Math.sin(t * PULSE_SPEED - u * WAVE_K), 0), 1.5);
+
+renderer.setAnimationLoop(() => {
+  const t = clock.getElapsedTime();
+  for (const m of timeMats) m.uniforms.uTime.value = t;
+
+  // swimming: slow drifting path + thrust bobbing synced to the pulse
+  const p = pulseAt(0.35, t);
+  jelly.position.set(
+    Math.sin(t * 0.050) * 2.1,
+    0.30 * Math.sin(t * 0.21) + 0.10 * p,
+    Math.cos(t * 0.043) * 1.7 - 0.6
+  );
+  jelly.rotation.y = t * 0.06;
+  jelly.rotation.z = 0.045 * Math.sin(t * 0.17);
+  jelly.rotation.x = 0.050 * Math.sin(t * 0.13 + 1.0);
+
+  shaftGroup.rotation.y = t * 0.018;
+
+  controls.update();
+  composer.render();
+});
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  composer.setSize(window.innerWidth, window.innerHeight);
+});
+</script>
+</body>
+</html>
