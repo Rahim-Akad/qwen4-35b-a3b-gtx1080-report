@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Qwen4-35B-A3B on GTX 1080 8 GB — animation test report</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 40px 20px 60px;
+    font: 16px/1.55 system-ui, "Segoe UI", Roboto, sans-serif;
+    background: radial-gradient(1200px 600px at 50% -10%, #1c2333 0%, #0b0e14 55%) #0b0e14;
+    color: #dfe5ee;
+  }
+  header { max-width: 1080px; margin: 0 auto 34px; text-align: center; }
+  h1 { font-size: 30px; margin: 0 0 10px; letter-spacing: .2px; }
+  h1 .accent { color: #7fd4ff; }
+  header p { margin: 0 auto; max-width: 760px; color: #9fb0c3; }
+  .grid {
+    max-width: 1080px; margin: 0 auto;
+    display: grid; gap: 22px;
+    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  }
+  .card {
+    background: #121826; border: 1px solid #232d40; border-radius: 14px;
+    overflow: hidden; display: flex; flex-direction: column;
+    box-shadow: 0 10px 30px rgba(0,0,0,.35);
+  }
+  .card a.thumb { display: block; line-height: 0; }
+  .card img { width: 100%; height: 190px; object-fit: cover; display: block; }
+  .card .body { padding: 16px 18px 18px; display: flex; flex-direction: column; gap: 10px; flex: 1; }
+  .card h2 { margin: 0; font-size: 20px; }
+  .card h2 a { color: #eaf1fa; text-decoration: none; }
+  .card h2 a:hover { color: #7fd4ff; }
+  .card p { margin: 0; color: #9fb0c3; font-size: 14.5px; flex: 1; }
+  .tech { font-size: 12.5px; color: #6f8199; }
+  .links { display: flex; gap: 10px; flex-wrap: wrap; }
+  .links a {
+    text-decoration: none; font-size: 14px; padding: 7px 13px; border-radius: 8px;
+    border: 1px solid #2c3a52; color: #bcd0e4; background: #182136;
+  }
+  .links a:hover { border-color: #7fd4ff; color: #eaf6ff; }
+  .links a.demo { background: #1d4ed8; border-color: #3b6fe0; color: #fff; font-weight: 600; }
+  .links a.demo:hover { background: #2563eb; }
+  footer { max-width: 1080px; margin: 36px auto 0; text-align: center; color: #6f8199; font-size: 13.5px; }
+  footer a { color: #7fd4ff; text-decoration: none; }
+  footer a:hover { text-decoration: underline; }
+  .stats { margin: 8px auto 0; max-width: 720px; font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Qwen4-35B-A3B on <span class="accent">NVIDIA GTX 1080 8 GB</span></h1>
+  <p>Three real-time, single-file 3D scenes written end-to-end by a local 35B MoE model
+     (engine v0.1.73, 256K context), each verified offline and in a headless browser.
+     Click a demo to run it — everything is served straight from GitHub Pages.</p>
+</header>
+
+<main class="grid">
+  <article class="card">
+    <a class="thumb" href="black-hole/black-hole.html"><img src="black-hole/preview.png" alt="Black hole reference frame"></a>
+    <div class="body">
+      <h2><a href="black-hole/black-hole.html">1 · Black hole</a></h2>
+      <p>Raymarched Schwarzschild lensing: exact null geodesics (RK4), turbulent accretion
+         disk with Doppler beaming, photon ring, warped star field, orbital camera.</p>
+      <div class="tech">WebGL2 + GLSL ES 3.0 · zero dependencies · runs offline</div>
+      <div class="links">
+        <a class="demo" href="black-hole/black-hole.html">▶ Run demo</a>
+        <a href="https://github.com/Rahim-Akad/qwen4-35b-a3b-gtx1080-report/blob/main/black-hole/REPORT.md">Report</a>
+        <a href="https://github.com/Rahim-Akad/qwen4-35b-a3b-gtx1080-report/blob/main/black-hole/TOKENS.md">Tokens</a>
+      </div>
+    </div>
+  </article>
+
+  <article class="card">
+    <a class="thumb" href="lighthouse-island/lighthouse-island.html"><img src="lighthouse-island/preview.png" alt="Lighthouse island reference frame"></a>
+    <div class="body">
+      <h2><a href="lighthouse-island/lighthouse-island.html">2 · Lighthouse island</a></h2>
+      <p>Clockwork lighthouse island over a storm sea: procedural ocean, sunset sky,
+         meshed gear trains, twin volumetric beams, gulls, pines, rain and spray.</p>
+      <div class="tech">Three.js r188 (CDN importmap) · 240 draw calls / 110k tris</div>
+      <div class="links">
+        <a class="demo" href="lighthouse-island/lighthouse-island.html">▶ Run demo</a>
+        <a href="https://github.com/Rahim-Akad/qwen4-35b-a3b-gtx1080-report/blob/main/lighthouse-island/REPORT.md">Report</a>
+        <a href="https://github.com/Rahim-Akad/qwen4-35b-a3b-gtx1080-report/blob/main/lighthouse-island/TOKENS.md">Tokens</a>
+      </div>
+    </div>
+  </article>
+
+  <article class="card">
+    <a class="thumb" href="jellyfish/jellyfish.html"><img src="jellyfish/preview.png" alt="Bioluminescent jellyfish reference frame"></a>
+    <div class="body">
+      <h2><a href="jellyfish/jellyfish.html">3 · Bioluminescent jellyfish</a></h2>
+      <p>Translucent jellyfish gliding through deep water: vertex-shader bell with a
+         contraction wave, phase-lagged tentacles, marine snow, light shafts, bloom.</p>
+      <div class="tech">Three.js r160 (CDN importmap) · custom GLSL pulse field</div>
+      <div class="links">
+        <a class="demo" href="jellyfish/jellyfish.html">▶ Run demo</a>
+        <a href="https://github.com/Rahim-Akad/qwen4-35b-a3b-gtx1080-report/blob/main/jellyfish/REPORT.md">Report</a>
+        <a href="https://github.com/Rahim-Akad/qwen4-35b-a3b-gtx1080-report/blob/main/jellyfish/TOKENS.md">Tokens</a>
+      </div>
+    </div>
+  </article>
+</main>
+
+<footer>
+  <p class="stats">
+    193 LLM calls · ~303 k generated tokens (output + reasoning) · 91–99 % prompt-cache reuse ·
+    stable ≈ 48 t/s decode on one GTX 1080 8 GB
+  </p>
+  <p>
+    <a href="https://github.com/Rahim-Akad/qwen4-35b-a3b-gtx1080-report">Repository & full report (README)</a> ·
+    snapshot 2026-12-23 · engine v0.1.73 · qwen4-35b-a3b-omko-iq4-xs-sm61-turbo
+  </p>
+</footer>
+</body>
+</html>
